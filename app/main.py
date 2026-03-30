@@ -1,6 +1,5 @@
 """
-API Iris com JWT - Versão Produção (Modularizada)
-Pronta para deploy em container/cloud
+API Iris com JWT - Versão Produção (Observabilidade Completa)
 """
 
 # ==============================
@@ -8,14 +7,33 @@ Pronta para deploy em container/cloud
 # ==============================
 import os
 import pickle
-import logging
+import time
 from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-# Auth (modularizado)
+from prometheus_fastapi_instrumentator import Instrumentator
+from prometheus_client import make_asgi_app
+
+# Logging
+from app.logging_config import setup_logging
+
+# Middleware
+from app.middleware import LoggingMiddleware
+
+# Metrics
+from app.metrics import (
+    PREDICTIONS_TOTAL,
+    LOGIN_ATTEMPTS,
+    ERRORS_TOTAL,
+    PREDICTION_LATENCY,
+    MODEL_LOADED,
+    AVG_CONFIDENCE,
+)
+
+# Auth
 from app.auth import (
     create_token,
     get_current_user,
@@ -27,16 +45,31 @@ from app.auth import (
 # CONFIG
 # ==============================
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
+API_VERSION = "4.1.0"
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
-)
-
-logger = logging.getLogger(__name__)
+logger = setup_logging(os.getenv("LOG_LEVEL", "INFO"))
 
 # ==============================
-# MODELOS (REQUEST / RESPONSE)
+# FASTAPI
+# ==============================
+app = FastAPI(
+    title="API Iris com JWT",
+    description="API de classificação Iris com observabilidade completa",
+    version=API_VERSION,
+)
+
+# 🔥 Middleware de logging
+app.add_middleware(LoggingMiddleware)
+
+# 🔥 Instrumentação automática (HTTP metrics)
+Instrumentator().instrument(app).expose(app)
+
+# 🔥 Endpoint /metrics (extra)
+metrics_app = make_asgi_app()
+app.mount("/metrics", metrics_app)
+
+# ==============================
+# MODELOS
 # ==============================
 class LoginRequest(BaseModel):
     username: str
@@ -81,11 +114,7 @@ for model_path in MODEL_PATHS:
             with open(model_path, "rb") as f:
                 modelo = pickle.load(f)
 
-            # tenta carregar classes junto
-            try:
-                classes = modelo.classes_
-            except:
-                classes = ["setosa", "versicolor", "virginica"]
+            classes = getattr(modelo, "classes_", ["setosa", "versicolor", "virginica"])
 
             logger.info(f"Modelo carregado de: {model_path}")
             break
@@ -94,17 +123,8 @@ for model_path in MODEL_PATHS:
 
 MODELO_OK = modelo is not None
 
-if not MODELO_OK:
-    logger.warning("Modelo NÃO encontrado! API iniciará sem predição")
-
-# ==============================
-# FASTAPI
-# ==============================
-app = FastAPI(
-    title="API Iris com JWT",
-    description="API de classificação Iris com autenticação JWT (produção-ready)",
-    version="4.0.0"
-)
+# 🔥 métrica do modelo
+MODEL_LOADED.set(1 if MODELO_OK else 0)
 
 # ==============================
 # ROOT
@@ -113,80 +133,83 @@ app = FastAPI(
 def home():
     return {
         "api": "Iris Classifier",
-        "versao": "4.0.0",
+        "versao": API_VERSION,
         "ambiente": ENVIRONMENT,
         "modelo_carregado": MODELO_OK,
-        "docs": "/docs"
+        "docs": "/docs",
+        "metrics": "/metrics",
+        "health": "/health",
     }
 
+
 # ==============================
-# HEALTH CHECK
+# HEALTH
 # ==============================
 @app.get("/health")
 def health():
     return {
         "status": "healthy" if MODELO_OK else "degraded",
         "modelo": MODELO_OK,
-        "ambiente": ENVIRONMENT
+        "ambiente": ENVIRONMENT,
+        "version": API_VERSION,
     }
 
+
 # ==============================
-# LOGIN (JWT)
+# LOGIN
 # ==============================
 @app.post("/login", response_model=TokenResponse)
 def login(credentials: LoginRequest):
-    """
-    Autentica usuário e retorna token JWT
-    """
+
     user = authenticate_user(credentials.username, credentials.password)
 
     if not user:
-        logger.warning(f"Login falhou para: {credentials.username}")
-        raise HTTPException(
-            status_code=401,
-            detail="Usuário ou senha incorretos"
-        )
+        LOGIN_ATTEMPTS.labels(status="failure").inc()
+
+        logger.warning(f"Login falhou: {credentials.username}")
+
+        raise HTTPException(status_code=401, detail="Usuário ou senha incorretos")
+
+    LOGIN_ATTEMPTS.labels(status="success").inc()
 
     token = create_token(user["username"], user["role"])
 
-    logger.info(f"Login bem-sucedido: {user['username']}")
+    logger.info(f"Login sucesso: {user['username']}")
 
     return TokenResponse(
         access_token=token,
-        expires_in=TOKEN_EXPIRE_MINUTES * 60
+        expires_in=TOKEN_EXPIRE_MINUTES * 60,
     )
 
+
 # ==============================
-# USUÁRIO ATUAL
+# ME
 # ==============================
 @app.get("/me")
 def get_me(current_user: dict = Depends(get_current_user)):
     return current_user
 
+
 # ==============================
-# PREDICT (PROTEGIDO)
+# PREDICT
 # ==============================
 @app.post("/predict", response_model=IrisResponse)
 def predict(
     payload: IrisRequest,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(get_current_user),
 ):
-    """
-    Endpoint protegido por JWT
-    """
 
     if not MODELO_OK:
-        raise HTTPException(
-            status_code=503,
-            detail="Modelo não disponível"
-        )
+        raise HTTPException(status_code=503, detail="Modelo não disponível")
+
+    start_time = time.time()
 
     try:
         features = np.array([[
             payload.sepal_length,
             payload.sepal_width,
             payload.petal_length,
-            payload.petal_width
+            payload.petal_width,
         ]])
 
         pred_idx = modelo.predict(features)[0]
@@ -194,7 +217,19 @@ def predict(
 
         classe = classes[pred_idx]
 
-        logger.info(f"Predicao: {classe} por {current_user['username']}")
+        # 🔥 métricas
+        PREDICTIONS_TOTAL.labels(
+            classe=classe,
+            user=current_user["username"]
+        ).inc()
+
+        latency = time.time() - start_time
+        PREDICTION_LATENCY.observe(latency)
+
+        avg_conf = float(np.mean(probs))
+        AVG_CONFIDENCE.set(avg_conf)
+
+        logger.info(f"Predição: {classe} por {current_user['username']}")
 
         return IrisResponse(
             sucesso=True,
@@ -203,9 +238,15 @@ def predict(
                 classes[i]: round(float(p), 4)
                 for i, p in enumerate(probs)
             },
-            usuario=current_user["username"]
+            usuario=current_user["username"],
         )
 
     except Exception as e:
-        logger.error(f"Erro na predicao: {e}")
+        ERRORS_TOTAL.labels(
+            endpoint="/predict",
+            error_type=type(e).__name__,
+        ).inc()
+
+        logger.error(f"Erro na predição: {e}")
+
         raise HTTPException(status_code=500, detail=str(e))
